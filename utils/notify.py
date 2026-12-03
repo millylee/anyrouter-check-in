@@ -5,6 +5,8 @@ from typing import Any, Literal
 
 import httpx
 
+from utils.newapi import safe_error_text
+
 
 class NotificationKit:
 	def __init__(self):
@@ -175,7 +177,7 @@ class NotificationKit:
 				func()
 				print(f'[{name}]: Message push successful!')
 			except Exception as e:
-				print(f'[{name}]: Message push failed! Reason: {str(e)}')
+				print(f'[{name}]: Message push failed! Reason: {safe_error_text(e)}')
 
 
 notify = NotificationKit()

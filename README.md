@@ -19,6 +19,8 @@
 
 - ✅ 多平台（兼容 NewAPI 与 OneAPI）
 - ✅ 单个/多账号自动签到
+- ✅ 适配新版 NewAPI：Bearer JWT、`/api/user/checkin` 与服务端签到状态
+- ✅ 钱包/个人资料页按钮兜底（Turnstile 或定制前端）
 - ✅ 多种机器人通知（可选）
 - ✅ 绕过 WAF 限制
 
@@ -30,23 +32,26 @@
 
 ### 2. 获取账号信息
 
-对于每个需要签到的账号，你需要获取：(可借助 [在线 Secrets 配置生成器](https://millylee.github.io/anyrouter-check-in/))
+AnyRouter 自 2026-11 升级到新版 NewAPI：面板不再使用旧 `session` Cookie，也不再要求 `New-Api-User` 请求头。每个 AnyRouter 账号准备**用户名/邮箱 + 密码**即可，脚本会用浏览器登录、取得短期 Bearer，并在同一浏览器上下文中查询签到状态与提交签到；token 只保存在本次运行内存中。
 
-1. **Cookies**: 用于身份验证
-2. **API User**: 用于请求头的 new-api-user 参数（自己配置其它平台时该值需要注意匹配）
+只有 AgentRouter 或仍运行旧版 `/api/user/sign_in` 的站点才需要 `cookies` + `api_user`。若自建站点仍使用旧接口，可把账号的 `provider` 设为 `anyrouter_legacy`，或通过 `PROVIDERS` 把 `check_in_mode` 设为 `legacy`。
 
-#### 获取 Cookies：
+#### 旧版 provider 获取 Cookies：
 
-1. 打开浏览器，访问 https://anyrouter.top/
-2. 登录你的账户
-3. 打开开发者工具 (F12)
-4. 切换到 "Application" 或 "存储" 选项卡
-5. 找到 "Cookies" 选项
-6. 复制所有 cookies
+1. 打开浏览器，访问对应站点并登录
+2. 打开开发者工具 (F12)
+3. 切换到 "Application" 或 "存储" 选项卡
+4. 找到 "Cookies" 选项，复制 `session`
 
-#### 获取 API User：
+![获取 cookies](./assets/request-session.png)
 
-按照下方图片教程操作获得。
+#### 旧版 provider 获取 API User：
+
+通过 F12 工具切到 Network 面板，过滤 Fetch/XHR，找到带 `New-Api-User` 的请求；该值通常是 5 位数。
+
+![获取 api_user](./assets/request-api-user.png)
+
+> [在线 Secrets 配置生成器](https://millylee.github.io/anyrouter-check-in/) 生成的主要是旧版 cookie 配置；新版 AnyRouter 请直接填写 `username`/`email` 与 `password`。
 
 ### 3. 设置 GitHub Environment Secret
 
@@ -66,41 +71,37 @@
 [
   {
     "name": "我的主账号",
-    "email": "account1@example.com",
-    "password": "account1_password"
+    "username": "your_username",
+    "password": "your_password"
   },
   {
     "name": "备用账号",
     "provider": "agentrouter",
     "email": "account2@example.com",
     "password": "account2_password"
+  },
+  {
+    "name": "旧版站点账号",
+    "provider": "anyrouter_legacy",
+    "cookies": {"session": "your_session"},
+    "api_user": "12345"
   }
 ]
 ```
 
 **字段说明**：
 
-- `email` + `password`：推荐的浏览器登录方式，登录成功后会自动获取 cookies 与用户标识
-- `cookies`：兼容旧版的 session cookies 登录方式
-- `api_user`：session cookies 登录时用于请求头的 new-api-user 参数；邮箱密码登录可省略
-- `provider` (可选)：指定使用的服务商，默认为 `anyrouter`
+- `username` 或 `email` + `password`：新版 AnyRouter 推荐方式；浏览器登录后自动获取 Bearer，不需要 `api_user`
+- `cookies` + `api_user`：仅用于 AgentRouter、旧版站点或显式 `legacy` provider
+- `provider` (可选)：指定使用的服务商，默认为 `anyrouter`（新版 NewAPI）
 - `name` (可选)：自定义账号显示名称，用于通知和日志中标识账号
 
 **默认值说明**：
 
-- 如果未提供 `provider` 字段，默认使用 `anyrouter`（向后兼容）
+- 如果未提供 `provider` 字段，默认使用新版 `anyrouter`
 - 如果未提供 `name` 字段，会使用 `Account 1`、`Account 2` 等默认名称
-- `anyrouter` 与 `agentrouter` 配置已内置，无需填写
-
-如果使用 session cookies 登录，接下来获取 cookies 与 api_user 的值。
-
-通过 F12 工具，切到 Application 面板，拿到 session 的值，最好重新登录下，该值 1 个月有效期，但有可能提前失效，失效后报 401 错误，到时请再重新获取。
-
-![获取 cookies](./assets/request-session.png)
-
-通过 F12 工具，切到 Network 面板，可以过滤下，只要 Fetch/XHR，找到带 `New-Api-User`，这个值正常是 5 位数，如果是负数或者个位数，正常是未登录。
-
-![获取 api_user](./assets/request-api-user.png)
+- `anyrouter`、`anyrouter_legacy` 与 `agentrouter` 配置已内置，无需填写
+- 默认 `anyrouter` 的旧 `session` Cookie 账号不会静默退回旧接口；会提示改用账号密码或 `anyrouter_legacy`
 
 ### 5. 启用 GitHub Actions
 
@@ -121,53 +122,50 @@
 
 ## 执行时间
 
-- 脚本每 6 小时执行一次（1. action 无法准确触发，基本延时 1~1.5h；2. 目前观测到 anyrouter 的签到是每 24h 而不是零点就可签到）
+- 脚本每 12 小时执行一次（1. action 无法准确触发，基本延时 1~1.5h；2. 目前观测到 anyrouter 的签到是每 24h 而不是零点就可签到）
+- 新版流程先读取服务端 `GET /api/user/checkin` 的 `checked_in_today`；今日已签到则不会重复提交，重复签到响应也按成功处理
 - 你也可以随时手动触发签到
 
 ## 注意事项
 
-- 请确保每个账号的 cookies 和 API User 都是正确的
-- 可以在 Actions 页面查看详细的运行日志
+- 新版 AnyRouter 请使用 `username`/`email` + `password`；旧 `session` Cookie 与 `New-Api-User` 已不适用
+- AgentRouter、旧版站点或 `anyrouter_legacy` 才需要检查 cookies 和 API User
+- 可以在 Actions 页面查看详细的运行日志；日志不会输出密码、Bearer、Cookie 值、代理地址或 Turnstile token
 - 支持部分账号失败，只要有账号成功签到，整个任务就不会失败
-- 报 401 错误，请重新获取 cookies，理论 1 个月失效，但有 Bug，详见 [#6](https://github.com/millylee/anyrouter-check-in/issues/6)
+- `AUTH_UNAUTHORIZED` 通常表示浏览器登录未取得有效 Bearer，或 refresh Cookie 已失效；请重新登录/更新账号密码
+- 若站点开启 Turnstile 且 widget 无法完成，脚本会停止并提示，不会发送空 token
 - 请求 200，但出现 Error 1040（08004）：Too many connections，官方数据库问题，目前已修复，但遇到几次了，详见 [#7](https://github.com/millylee/anyrouter-check-in/issues/7)
 
 ## 配置示例
 
-### 基础配置（向后兼容）
+### 基础配置（新版 AnyRouter）
 
-假设你有两个账号需要签到，不指定 provider 时默认使用 anyrouter：
+不指定 provider 时默认使用新版 `anyrouter`，只需用户名/邮箱和密码：
 
 ```json
 [
   {
-    "cookies": {
-      "session": "abc123session"
-    },
-    "api_user": "user123"
+    "username": "account1",
+    "password": "account1_password"
   },
   {
-    "cookies": {
-      "session": "xyz789session"
-    },
-    "api_user": "user456"
+    "email": "account2@example.com",
+    "password": "account2_password"
   }
 ]
 ```
 
-### 多服务商配置
+### 多服务商与旧版配置
 
-如果你需要同时使用多个服务商（如 anyrouter 和 agentrouter）：
+新版 AnyRouter 使用账号密码；AgentRouter 自动签到、旧版站点继续使用 cookies + `api_user`：
 
 ```json
 [
   {
     "name": "AnyRouter 主账号",
     "provider": "anyrouter",
-    "cookies": {
-      "session": "abc123session"
-    },
-    "api_user": "user123"
+    "username": "account1",
+    "password": "account1_password"
   },
   {
     "name": "AgentRouter 备用",
@@ -176,13 +174,21 @@
       "session": "xyz789session"
     },
     "api_user": "user456"
+  },
+  {
+    "name": "旧版站点账号",
+    "provider": "anyrouter_legacy",
+    "cookies": {
+      "session": "abc123session"
+    },
+    "api_user": "user123"
   }
 ]
 ```
 
 ## 自定义 Provider 配置（可选）
 
-默认情况下，`anyrouter`、`agentrouter` 已内置配置，无需额外设置。如果你需要使用其他服务商，可以通过环境变量 `PROVIDERS` 配置：
+默认内置 `anyrouter`（新版 NewAPI）、`anyrouter_legacy`（旧 `/api/user/sign_in`）与 `agentrouter`（自动签到）。部分覆盖同名 provider 时，未提供的字段会继承内置配置。
 
 ### 基础配置（仅域名）
 
@@ -196,18 +202,21 @@
 }
 ```
 
-### 完整配置（自定义路径）
-
-如果服务商使用了不同的 API 路径、请求头或需要 WAF 绕过，可以额外指定：
+全新的自定义 provider 默认走 `legacy`；若站点是新版 NewAPI，请显式指定 `check_in_mode: "newapi"` 与签到路径：
 
 ```json
 {
   "customrouter": {
     "domain": "https://custom.example.com",
-    "login_path": "/auth/login",
-    "sign_in_path": "/api/checkin",
-    "user_info_path": "/api/profile",
-    "api_user_key": "New-Api-User",
+    "login_path": "/sign-in",
+    "login_paths": ["/sign-in", "/login"],
+    "check_in_mode": "newapi",
+    "status_path": "/api/status",
+    "refresh_path": "/api/user/auth/refresh",
+    "checkin_path": "/api/user/checkin",
+    "checkin_status_path": "/api/user/checkin",
+    "checkin_page_paths": ["/wallet", "/profile"],
+    "ui_checkin_enabled": true,
     "bypass_method": "waf_cookies",
     "waf_cookie_names": ["acw_tc", "cdn_sec_tc", "acw_sc__v2"]
   }
@@ -217,9 +226,7 @@
 **关于 `bypass_method`**：
 
 - 不设置或设置为 `null`：直接使用用户提供的 cookies 进行请求（适合无 WAF 保护的网站）
-- 设置为 `"waf_cookies"`：使用 CloakBrowser 打开浏览器获取 WAF cookies 后再进行请求（适合有 WAF 保护的网站）
-
-> 注：`anyrouter` 和 `agentrouter` 已内置默认配置，无需在 `PROVIDERS` 中配置
+- 设置为 `"waf_cookies"`：使用 CloakBrowser 打开浏览器获取 WAF cookies；新版 NewAPI 请求会复用同一浏览器上下文
 
 ### 在 GitHub Actions 中配置
 
@@ -230,45 +237,37 @@
 
 **字段说明**：
 
-- `domain` (必需)：服务商的域名
-- `login_path` (可选)：登录页面路径，默认为 `/login`（仅在 `bypass_method` 为 `"waf_cookies"` 时使用）
-- `sign_in_path` (可选)：签到 API 路径，默认为 `/api/user/sign_in`
+- `domain` (必需)：服务商的绝对 http(s) origin；不可包含 userinfo、query 或路径，默认端口与主机会规范化
+- `login_path` / `login_paths` (可选)：WAF 预热路径与浏览器登录候选路径，默认 `/login`；所有路径必须是同源相对路径
+- `login_api_path` (可选)：新版登录响应监听路径，默认 `/api/user/login`
+- `check_in_mode` (可选)：`legacy`（旧 cookie 流程）、`newapi`（Bearer + `/api/user/checkin`）、`automatic`（查询用户信息自动签到）；显式设置时优先于 `sign_in_path`
+- `sign_in_path` (可选)：**仅 `legacy` 使用**的旧签到 POST 路径，默认 `/api/user/sign_in`；未显式设置 `check_in_mode` 时，`null` 兼容旧配置的自动签到语义
+- `checkin_path` / `checkin_status_path` (可选)：新版 GET 状态与 POST 签到路径，内置 `anyrouter` 均为 `/api/user/checkin`
+- `status_path` / `refresh_path` (可选)：`/api/status` 与 `/api/user/auth/refresh`，用于读取 Turnstile 状态和轮换短期 Bearer
+- `checkin_page_paths` / `ui_checkin_enabled` (可选)：Turnstile 或定制前端下，依次尝试钱包/个人资料页按钮；API 状态仍是事实来源
 - `user_info_path` (可选)：用户信息 API 路径，默认为 `/api/user/self`
-- `api_user_key` (可选)：API 用户标识请求头名称，默认为 `new-api-user`
-- `bypass_method` (可选)：WAF 绕过方法
-  - `"waf_cookies"`：使用 CloakBrowser 打开浏览器获取 WAF cookies 后再执行签到
-  - 不设置或 `null`：直接使用用户 cookies 执行签到（适合无 WAF 保护的网站）
-- `waf_cookie_names` (可选)：绕过 WAF 所需 cookie 的名称列表，`bypass_method` 为 `waf_cookies` 时必须设置
-
-**配置示例**（完整）：
-
-```json
-{
-  "customrouter": {
-    "domain": "https://custom.example.com",
-    "login_path": "/auth/login",
-    "sign_in_path": "/api/checkin",
-    "user_info_path": "/api/profile",
-    "api_user_key": "x-user-id",
-    "bypass_method": "waf_cookies"
-  }
-}
-```
+- `api_user_key` (可选)：**仅 `legacy` 使用**的用户 ID 请求头，默认为 `new-api-user`
+- `quota_per_unit` (可选)：额度显示换算单位，默认 `500000`；`/api/status` 返回值优先
+- `bypass_method` / `waf_cookie_names` (可选)：WAF 绕过方法与所需 cookie 名称列表
 
 **内置配置说明**：
 
 - `anyrouter`：
-  - `bypass_method: "waf_cookies"`（需要先获取 WAF cookies，然后执行签到）
-  - `sign_in_path: "/api/user/sign_in"`
+  - `check_in_mode: "newapi"`，`login_paths: ["/sign-in", "/login"]`
+  - `checkin_path: "/api/user/checkin"`，Bearer 认证，钱包页优先、个人资料页兜底
+  - `bypass_method: "waf_cookies"`，`persist_profile: true`
+- `anyrouter_legacy`：
+  - `check_in_mode: "legacy"`，`sign_in_path: "/api/user/sign_in"` + `new-api-user`
 - `agentrouter`：
-  - `bypass_method: "waf_cookies"`（需要获取 `acw_tc`）
-  - `sign_in_path: null`（查询用户信息时自动签到）
-  - `use_proxy: true`
+  - `sign_in_path: null`，`check_in_mode: "automatic"`（查询用户信息时自动签到）
+  - `bypass_method: "waf_cookies"`，`use_proxy: true`
 
 **重要提示**：
 
-- `PROVIDERS` 是可选的，不配置则使用内置的 `anyrouter` 和 `agentrouter`
-- 自定义的 provider 配置会覆盖同名的默认配置
+- `PROVIDERS` 是可选的，不配置则使用三个内置 provider
+- 自定义的 provider 配置会覆盖同名默认配置；同名 override 可以省略 `domain`，其他未提供的字段继续继承
+- 显式 `null` 对可选路径表示清空，对 `check_in_mode` / `quota_per_unit` 等标量表示继承默认值
+- 若旧版站点仍用 `anyrouter` 名称，请在账号中改用 `provider: "anyrouter_legacy"`，或显式覆盖 `check_in_mode: "legacy"`
 
 ## 代理配置（可选）
 
@@ -345,11 +344,12 @@ PROVIDERS={"agentrouter":{"use_proxy":true}}
 
 如果签到失败，请检查：
 
-1. 账号配置格式是否正确
-2. cookies 是否过期
-3. API User 是否正确
-4. 网站是否更改了签到接口
-5. 查看 Actions 运行日志获取详细错误信息
+1. 新版 AnyRouter 是否使用了 `username`/`email` + `password`，而不是旧 `session` Cookie
+2. AgentRouter / `anyrouter_legacy` 的 cookies 和 API User 是否仍有效
+3. 浏览器登录是否被 Turnstile、2FA、密码加密或登录 challenge 拦截
+4. `/api/status` 是否显示 `checkin_enabled: true`，以及 `turnstile_check` 是否开启
+5. 自建站点是否应改用 `check_in_mode: "legacy"` 或 `checkin_path` 等新版字段
+6. 查看 Actions 运行日志获取详细错误信息（敏感值已脱敏）
 
 ## 本地开发环境设置
 
@@ -365,7 +365,7 @@ uv run python -m cloakbrowser install
 
 # 创建 .env 文件并配置（注意：JSON 必须是单行格式）
 # 示例：
-# ANYROUTER_ACCOUNTS=[{"name":"账号1","email":"your@email.com","password":"your_password"}]
+# ANYROUTER_ACCOUNTS=[{"name":"账号1","username":"your_username","password":"your_password"}]
 # PROVIDERS={"agentrouter":{"domain":"https://agentrouter.org"}}
 # PROXY_SUBSCRIPTION_URL=https://example.com/sub?token=xxx
 # CHECKIN_PROXY_URL=http://127.0.0.1:7890
