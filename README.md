@@ -81,8 +81,9 @@
 **字段说明**：
 
 - `email` + `password`：推荐的浏览器登录方式，登录成功后会自动获取 cookies 与用户标识
+- `token`：**推荐的访问令牌方式**，站点「设置 → 访问令牌」生成的 PAT，走 `Authorization: Bearer`，不受 session 过期影响
 - `cookies`：兼容旧版的 session cookies 登录方式
-- `api_user`：session cookies 登录时用于请求头的 new-api-user 参数；邮箱密码登录可省略
+- `api_user`：session cookies 登录时用于请求头的 new-api-user 参数；邮箱密码登录、访问令牌登录可省略
 - `provider` (可选)：指定使用的服务商，默认为 `anyrouter`
 - `name` (可选)：自定义账号显示名称，用于通知和日志中标识账号
 
@@ -91,6 +92,23 @@
 - 如果未提供 `provider` 字段，默认使用 `anyrouter`（向后兼容）
 - 如果未提供 `name` 字段，会使用 `Account 1`、`Account 2` 等默认名称
 - `anyrouter` 与 `agentrouter` 配置已内置，无需填写
+
+### 访问令牌登录（推荐）
+
+站点启用了访问令牌（PAT）后，无需再维护浏览器会话，直接填令牌即可：
+
+```json
+[
+  {
+    "name": "AnyRouter 主账号",
+    "token": "pat_xxxxxxxxxxxxxxxx"
+  }
+]
+```
+
+创建令牌时至少勾选：**个人资料 → 查看**（`profile:read`）与 **钱包 → 查看 + 编辑**（`wallet:write`，签到接口所需）。令牌走 `Authorization: Bearer`，`api_user` 可省略；过期时间建议选 1 年或永不过期。
+
+### session cookies 登录
 
 如果使用 session cookies 登录，接下来获取 cookies 与 api_user 的值。
 
@@ -129,7 +147,8 @@
 - 请确保每个账号的 cookies 和 API User 都是正确的
 - 可以在 Actions 页面查看详细的运行日志
 - 支持部分账号失败，只要有账号成功签到，整个任务就不会失败
-- 报 401 错误，请重新获取 cookies，理论 1 个月失效，但有 Bug，详见 [#6](https://github.com/millylee/anyrouter-check-in/issues/6)
+- 报 401 错误：优先改用 `token` 访问令牌登录；仍用 cookies 的请重新获取，理论 1 个月失效，但有 Bug，详见 [#6](https://github.com/millylee/anyrouter-check-in/issues/6)
+- 报 404 错误：站点已把签到接口从 `/api/user/sign_in` 改为 `/api/user/checkin`，本项目已同步，自定义 `PROVIDERS` 的需自行改 `sign_in_path`
 - 请求 200，但出现 Error 1040（08004）：Too many connections，官方数据库问题，目前已修复，但遇到几次了，详见 [#7](https://github.com/millylee/anyrouter-check-in/issues/7)
 
 ## 配置示例
@@ -232,7 +251,7 @@
 
 - `domain` (必需)：服务商的域名
 - `login_path` (可选)：登录页面路径，默认为 `/login`（仅在 `bypass_method` 为 `"waf_cookies"` 时使用）
-- `sign_in_path` (可选)：签到 API 路径，默认为 `/api/user/sign_in`
+- `sign_in_path` (可选)：签到 API 路径，默认为 `/api/user/checkin`（旧版 new-api 为 `/api/user/sign_in`）
 - `user_info_path` (可选)：用户信息 API 路径，默认为 `/api/user/self`
 - `api_user_key` (可选)：API 用户标识请求头名称，默认为 `new-api-user`
 - `bypass_method` (可选)：WAF 绕过方法

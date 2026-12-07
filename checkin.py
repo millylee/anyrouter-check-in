@@ -312,6 +312,10 @@ def execute_check_in(client, account_name: str, provider_config, headers: dict):
 				return False
 	else:
 		print(f'[FAILED] {account_name}: Check-in failed - HTTP {response.status_code}')
+		if response.status_code == 401:
+			print('HINT: 访问令牌无效或已过期，请在站点「设置 -> 访问令牌」重新生成（需 wallet:write 权限）')
+		elif response.status_code == 404:
+			print(f'HINT: 签到端点 {sign_in_url} 不存在，站点可能已更改 API 路径（新版 new-api 为 /api/user/checkin）')
 		return False
 
 
@@ -362,11 +366,18 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 
 	print(f'[INFO] {account_name}: Using provider "{account.provider}" ({provider_config.domain})')
 
-	# 邮箱密码优先
+	# 访问令牌优先（不依赖浏览器会话，不受 session 过期影响）
 	all_cookies = None
 	resolved_api_user: str | None = None
 	auth_method = None
-	if account.has_login_credentials():
+	if account.has_access_token():
+		print(f'[INFO] {account_name}: Attempting access token login (priority)...')
+		auth_method = 'access token'
+		waf_cookies = await prepare_cookies(account_name, provider_config, {})
+		if waf_cookies is None:
+			return False, None, None
+		all_cookies = waf_cookies
+	elif account.has_login_credentials():
 		print(f'[INFO] {account_name}: Attempting email/password login (priority)...')
 		assert account.email is not None and account.password is not None
 		login_result = await login_with_credentials(
@@ -403,6 +414,7 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		provider_config,
 		api_user_override=resolved_api_user,
 		use_proxy=provider_config.use_proxy,
+		token=account.token,
 	)
 
 
@@ -414,6 +426,7 @@ def run_check_in_requests(
 	*,
 	api_user_override: str | None = None,
 	use_proxy: bool = False,
+	token: str | None = None,
 ) -> tuple[bool, dict | None, dict | None]:
 	"""执行 HTTP 签到请求（同步，避免在 async 上下文中使用阻塞 httpx）。"""
 	try:
@@ -447,6 +460,8 @@ def run_check_in_requests(
 			api_user = api_user_override or account.api_user
 			if api_user:
 				headers[provider_config.api_user_key] = api_user
+			if token:
+				headers['Authorization'] = f'Bearer {token}'
 
 			user_info_url = f'{provider_config.domain}{provider_config.user_info_path}'
 			user_info_before = get_user_info(client, headers, user_info_url)
