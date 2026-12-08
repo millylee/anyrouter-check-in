@@ -374,10 +374,13 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 	if account.has_access_token():
 		print(f'[INFO] {account_name}: Attempting access token login (priority)...')
 		auth_method = 'access token'
-		if provider_config.sign_in_path == NEW_API_CHECKIN_PATH:
-			all_cookies = {}
-		else:
-			all_cookies = await prepare_cookies(account_name, provider_config, {})
+		# ESA/Tengine WAF 对无 WAF cookie 的请求一律返回 200 HTML 拦截页（x-tengine-error:
+		# denied by http_custom），与是否携带 Authorization 无关，因此 PAT 路径同样必须先过
+		# WAF（prepare_cookies 内部按 needs_waf_cookies 决定是否启动浏览器）。
+		waf_cookies = await prepare_cookies(account_name, provider_config, {})
+		if waf_cookies is None:
+			return False, None, None
+		all_cookies = waf_cookies
 	elif account.has_login_credentials():
 		print(f'[INFO] {account_name}: Attempting email/password login (priority)...')
 		assert account.email is not None and account.password is not None

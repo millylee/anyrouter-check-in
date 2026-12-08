@@ -108,14 +108,15 @@ def test_new_api_pat_via_account_entry_point(monkeypatch, scenario, state, reque
 	account = AccountConfig(cookies=None, provider='anyrouter', api_user='old-user-id', token='pat_test')
 	requests: list[str] = []
 
-	async def unexpected_browser(*args, **kwargs):
-		pytest.fail('New API PAT should use the dashboard API directly')
+	async def fake_waf_cookies(*args, **kwargs):
+		# ESA/Tengine WAF 会拦截无 WAF cookie 的请求，PAT 路径同样要先过 WAF。
+		return {'acw_tc': 'waf', 'cdn_sec_tc': 'waf', 'acw_sc__v2': 'waf'}
 
 	def respond(request: httpx.Request):
 		assert request.url.host == 'anyrouter.top'
 		assert request.headers['Authorization'] == 'Bearer pat_test'
 		assert request.headers['Accept'] == 'application/json'
-		assert 'Cookie' not in request.headers
+		assert 'acw_sc__v2=waf' in request.headers.get('Cookie', '')
 		assert 'New-Api-User' not in request.headers
 		if request.url.path == '/api/user/self':
 			requests.append('profile')
@@ -156,7 +157,7 @@ def test_new_api_pat_via_account_entry_point(monkeypatch, scenario, state, reque
 
 	client = httpx.Client(transport=httpx.MockTransport(respond))
 	monkeypatch.setattr(checkin.httpx, 'Client', lambda **kwargs: client)
-	monkeypatch.setattr(checkin, 'prepare_cookies', unexpected_browser)
+	monkeypatch.setattr(checkin, 'prepare_cookies', fake_waf_cookies)
 
 	success, _, after = asyncio.run(checkin.check_in_account(account, 0, AppConfig.load_from_env()))
 
