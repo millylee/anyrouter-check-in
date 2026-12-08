@@ -547,6 +547,7 @@ async def main():
 	notification_content = []
 	current_balances = {}
 	account_check_in_details = {}
+	notified_accounts: set[str] = set()
 	need_notify = False
 	balance_changed = False
 
@@ -611,12 +612,14 @@ async def main():
 				elif user_info_after:
 					account_result += f'\n{user_info_after.get("error", "Unknown error")}'
 				notification_content.append(account_result)
+				notified_accounts.add(account_name)
 
 		except Exception as e:
 			account_name = account.get_display_name(i)
 			print(f'[FAILED] {account_name} processing exception: {e}')
 			need_notify = True
 			notification_content.append(f'[FAIL] {account_name} exception: {str(e)[:50]}...')
+			notified_accounts.add(account_name)
 
 	current_balance_hash = generate_balance_hash(current_balances) if current_balances else None
 	if current_balance_hash:
@@ -637,9 +640,11 @@ async def main():
 			if account_key in account_check_in_details:
 				detail = account_check_in_details[account_key]
 				account_name = detail['name']
-				account_result = format_check_in_notification(detail)
-				if not any(account_name in item for item in notification_content):
-					notification_content.append(account_result)
+				# Exact-name check, not substring: a short account name (e.g. "mi") is a
+				# substring of other names (e.g. "huan666-mi") and must not be skipped.
+				if account_name not in notified_accounts:
+					notification_content.append(format_check_in_notification(detail))
+					notified_accounts.add(account_name)
 
 	if current_balance_hash:
 		save_balance_hash(current_balance_hash)
