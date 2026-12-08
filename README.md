@@ -106,7 +106,9 @@
 ]
 ```
 
-创建令牌时至少勾选：**个人资料 → 查看**（`profile:read`）与 **钱包 → 查看 + 编辑**（`wallet:write`，签到接口所需）。令牌走 `Authorization: Bearer`，`api_user` 可省略；建议使用专用、可撤销且设有过期时间的令牌。
+创建令牌时勾选 **个人资料 → 查看**（`profile:read`）以及 **钱包 → 查看、编辑**（`wallet:read`、`wallet:write`）。New API 站点直接使用 `Authorization: Bearer` 请求，`api_user` 可省略。建议使用专用、可撤销且设有过期时间的令牌。
+
+New API 站点先用 `GET /api/user/checkin` 查询状态，确认今日未签到后才提交一次。已签到的账号会跳过提交。提交结果不明确时，脚本只再查询一次状态。通知中的奖励取自服务端返回的签到奖励字段。
 
 ### session cookies 登录
 
@@ -149,6 +151,7 @@
 - 支持部分账号失败，只要有账号成功签到，整个任务就不会失败
 - 报 401 错误：优先改用 `token` 访问令牌登录；仍用 cookies 的请重新获取，理论 1 个月失效，但有 Bug，详见 [#6](https://github.com/millylee/anyrouter-check-in/issues/6)
 - 报 404 错误：内置 AnyRouter 已使用 `/api/user/checkin`。自定义站点仅在上游已升级时，才需要显式设置 `sign_in_path: "/api/user/checkin"`。
+- 签到接口返回 HTML、重定向或要求 Turnstile 验证：检查服务地址是否正确，或在站点页面完成签到。脚本会报告接口响应，预检无法确认状态时会停止。
 - 请求 200，但出现 Error 1040（08004）：Too many connections，官方数据库问题，目前已修复，但遇到几次了，详见 [#7](https://github.com/millylee/anyrouter-check-in/issues/7)
 
 ## 配置示例
@@ -277,8 +280,8 @@
 **内置配置说明**：
 
 - `anyrouter`：
-  - `bypass_method: "waf_cookies"`（需要先获取 WAF cookies，然后执行签到）
-  - `sign_in_path: "/api/user/sign_in"`
+  - `sign_in_path: "/api/user/checkin"`（启用 New API 状态预检）
+  - PAT 直接通过 API 登录。Cookie 登录沿用浏览器会话配置。
 - `agentrouter`：
   - `bypass_method: "waf_cookies"`（需要获取 `acw_tc`）
   - `sign_in_path: null`（查询用户信息时自动签到）

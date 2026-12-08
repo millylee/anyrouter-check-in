@@ -8,6 +8,8 @@ import os
 from dataclasses import dataclass
 from typing import Dict, List, Literal
 
+NEW_API_CHECKIN_PATH = '/api/user/checkin'
+
 
 @dataclass
 class ProviderConfig:
@@ -86,7 +88,7 @@ class AppConfig:
 				name='anyrouter',
 				domain='https://anyrouter.top',
 				login_path='/login',
-				sign_in_path='/api/user/checkin',
+				sign_in_path=NEW_API_CHECKIN_PATH,
 				user_info_path='/api/user/self',
 				api_user_key='new-api-user',
 				bypass_method='waf_cookies',

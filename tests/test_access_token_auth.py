@@ -86,35 +86,81 @@ def test_provider_defaults_keep_legacy_custom_and_explicit_paths(monkeypatch):
 
 
 @pytest.mark.parametrize(
-	('status', 'body', 'expected'),
+	('scenario', 'state', 'requests_expected'),
 	[
-		(200, {'success': True, 'data': {'quota_awarded': 500000}}, True),
-		(200, {'success': False, 'message': 'Already checked in today'}, True),
-		(401, {}, False),
+		('award', 'awarded', ['profile', 'status', 'submit', 'profile']),
+		('already', 'already_checked', ['profile', 'status']),
+		('preflight_html', 'failed', ['profile', 'status']),
+		('disabled', 'failed', ['profile', 'status']),
+		('scope_denied', 'failed', ['profile', 'status']),
+		('login_redirect', 'failed', ['profile', 'status']),
+		('profile_denied', 'failed', ['profile']),
+		('read_timeout', 'confirmed', ['profile', 'status', 'submit', 'status', 'profile']),
+		('concurrent_checkin', 'confirmed', ['profile', 'status', 'submit', 'status', 'profile']),
+		('submit_html', 'failed', ['profile', 'status', 'submit', 'status']),
+		('invalid_award', 'failed', ['profile', 'status', 'submit', 'status']),
+		('human_verification', 'failed', ['profile', 'status', 'submit']),
 	],
 )
-def test_custom_token_without_cookies_reaches_http(monkeypatch, status, body, expected):
+def test_new_api_pat_via_account_entry_point(monkeypatch, scenario, state, requests_expected):
 	monkeypatch.delenv('CHECKIN_PROXY_URL', raising=False)
-	provider = ProviderConfig(name='test', domain='https://test.example.com', sign_in_path='/api/user/checkin')
-	account = AccountConfig(cookies=None, provider='test', token='pat_test')
-	requests: list[httpx.Request] = []
+	monkeypatch.delenv('PROVIDERS', raising=False)
+	account = AccountConfig(cookies=None, provider='anyrouter', api_user='old-user-id', token='pat_test')
+	requests: list[str] = []
+
+	async def unexpected_browser(*args, **kwargs):
+		pytest.fail('New API PAT should use the dashboard API directly')
 
 	def respond(request: httpx.Request):
-		requests.append(request)
+		assert request.url.host == 'anyrouter.top'
+		assert request.headers['Authorization'] == 'Bearer pat_test'
+		assert request.headers['Accept'] == 'application/json'
+		assert 'Cookie' not in request.headers
+		assert 'New-Api-User' not in request.headers
+		if request.url.path == '/api/user/self':
+			requests.append('profile')
+			if scenario == 'profile_denied':
+				return httpx.Response(401)
+			return httpx.Response(200, json={'success': True, 'data': {'quota': 0, 'used_quota': 0}})
+
+		assert request.url.path == '/api/user/checkin'
 		if request.method == 'POST':
-			return httpx.Response(status, json=body)
-		return httpx.Response(200, json={'success': True, 'data': {'quota': 0, 'used_quota': 0}})
+			requests.append('submit')
+			if scenario == 'submit_html':
+				return httpx.Response(200, headers={'Content-Type': 'text/html'}, text='<html>success</html>')
+			if scenario == 'read_timeout':
+				raise httpx.ReadTimeout('lost response', request=request)
+			if scenario == 'concurrent_checkin':
+				return httpx.Response(200, json={'success': False, 'message': 'Already checked in today'})
+			if scenario == 'invalid_award':
+				return httpx.Response(200, json={'success': True, 'data': {'quota_awarded': True}})
+			if scenario == 'human_verification':
+				return httpx.Response(200, json={'success': False, 'message': 'Turnstile token is empty'})
+			return httpx.Response(
+				200, json={'success': True, 'data': {'checkin_date': '2026-12-08', 'quota_awarded': 500000}}
+			)
+
+		requests.append('status')
+		if scenario == 'preflight_html':
+			return httpx.Response(200, headers={'Content-Type': 'text/html'}, text='<html>secret body</html>')
+		if scenario == 'disabled':
+			return httpx.Response(200, json={'success': False, 'message': 'Check-in feature is not enabled'})
+		if scenario == 'scope_denied':
+			return httpx.Response(403, json={'success': False, 'code': 'ACCESS_TOKEN_SCOPE_DENIED'})
+		if scenario == 'login_redirect':
+			return httpx.Response(302, headers={'Location': '/login'})
+		checked = scenario == 'already' or (scenario in ('read_timeout', 'concurrent_checkin') and 'submit' in requests)
+		return httpx.Response(
+			200, json={'success': True, 'data': {'enabled': True, 'stats': {'checked_in_today': checked}}}
+		)
 
 	client = httpx.Client(transport=httpx.MockTransport(respond))
 	monkeypatch.setattr(checkin.httpx, 'Client', lambda **kwargs: client)
+	monkeypatch.setattr(checkin, 'prepare_cookies', unexpected_browser)
 
-	success, _, _ = asyncio.run(checkin.check_in_account(account, 0, AppConfig(providers={'test': provider})))
+	success, _, after = asyncio.run(checkin.check_in_account(account, 0, AppConfig.load_from_env()))
 
-	assert success is expected
-	assert [(request.method, request.url.path) for request in requests] == [
-		('GET', '/api/user/self'),
-		('POST', '/api/user/checkin'),
-		('GET', '/api/user/self'),
-	]
-	assert all(request.headers['Authorization'] == 'Bearer pat_test' for request in requests)
-	assert all('Cookie' not in request.headers for request in requests)
+	assert success is (state != 'failed')
+	assert after['new_api_checkin'].state == state
+	assert 'secret body' not in after['new_api_checkin'].message
+	assert requests == requests_expected

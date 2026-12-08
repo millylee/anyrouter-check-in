@@ -33,8 +33,9 @@ from utils.browser import (
 	verify_browser_login,
 	wait_for_waf_ready,
 )
-from utils.config import AccountConfig, AppConfig, load_accounts_config
+from utils.config import NEW_API_CHECKIN_PATH, AccountConfig, AppConfig, load_accounts_config
 from utils.debug import debug_print, is_debug_enabled
+from utils.newapi import CheckinResult, execute_new_api_checkin
 from utils.notify import notify
 from utils.proxy import get_playwright_proxy, get_proxy_server
 
@@ -367,16 +368,16 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 	print(f'[INFO] {account_name}: Using provider "{account.provider}" ({provider_config.domain})')
 
 	# 访问令牌优先（不依赖浏览器会话，不受 session 过期影响）
-	all_cookies = None
+	all_cookies: dict | None = None
 	resolved_api_user: str | None = None
 	auth_method = None
 	if account.has_access_token():
 		print(f'[INFO] {account_name}: Attempting access token login (priority)...')
 		auth_method = 'access token'
-		waf_cookies = await prepare_cookies(account_name, provider_config, {})
-		if waf_cookies is None:
-			return False, None, None
-		all_cookies = waf_cookies
+		if provider_config.sign_in_path == NEW_API_CHECKIN_PATH:
+			all_cookies = {}
+		else:
+			all_cookies = await prepare_cookies(account_name, provider_config, {})
 	elif account.has_login_credentials():
 		print(f'[INFO] {account_name}: Attempting email/password login (priority)...')
 		assert account.email is not None and account.password is not None
@@ -445,6 +446,8 @@ def run_check_in_requests(
 		with httpx.Client(**client_kwargs) as client:
 			client.cookies.update(all_cookies)
 
+			is_new_api = provider_config.sign_in_path == NEW_API_CHECKIN_PATH
+			provider_domain = provider_config.domain.rstrip('/') if is_new_api else provider_config.domain
 			headers = {
 				'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36',
 				'Accept': 'application/json, text/plain, */*',
@@ -457,19 +460,34 @@ def run_check_in_requests(
 				'Sec-Fetch-Mode': 'cors',
 				'Sec-Fetch-Site': 'same-origin',
 			}
+			if is_new_api:
+				headers = {'Accept': 'application/json'}
 
 			api_user = api_user_override or account.api_user
-			if api_user:
+			if api_user and not (is_new_api and token):
 				headers[provider_config.api_user_key] = api_user
 			if token:
 				headers['Authorization'] = f'Bearer {token}'
 
-			user_info_url = f'{provider_config.domain}{provider_config.user_info_path}'
+			user_info_url = f'{provider_domain}{provider_config.user_info_path}'
 			user_info_before = get_user_info(client, headers, user_info_url)
 			if user_info_before and user_info_before.get('success'):
 				print(user_info_before['display'])
 			elif user_info_before:
 				print(user_info_before.get('error', 'Unknown error'))
+
+			if is_new_api:
+				if user_info_before and user_info_before.get('success'):
+					result = execute_new_api_checkin(client, provider_domain + NEW_API_CHECKIN_PATH, headers)
+				else:
+					reason = user_info_before.get('error') if user_info_before else '无法读取账户资料'
+					result = CheckinResult('failed', f'账户资料验证失败，未发送签到请求。{reason}')
+				level = 'SUCCESS' if result.success else 'FAILED'
+				print(f'[{level}] {account_name}: {result.message}')
+				user_info_after = user_info_before
+				if result.state in ('awarded', 'confirmed'):
+					user_info_after = get_user_info(client, headers, user_info_url)
+				return result.success, user_info_before, {**(user_info_after or {}), 'new_api_checkin': result}
 
 			if provider_config.needs_manual_check_in():
 				success = execute_check_in(client, account_name, provider_config, headers)
@@ -533,10 +551,15 @@ async def main():
 		account_key = f'account_{i + 1}'
 		try:
 			success, user_info_before, user_info_after = await check_in_account(account, i, app_config)
+			new_api_checkin = user_info_after.get('new_api_checkin') if user_info_after else None
 			if success:
 				success_count += 1
 
-			should_notify_this_account = False
+			should_notify_this_account = new_api_checkin is not None and new_api_checkin.state in (
+				'awarded',
+				'confirmed',
+			)
+			need_notify = need_notify or should_notify_this_account
 
 			if not success:
 				should_notify_this_account = True
@@ -558,7 +581,7 @@ async def main():
 					total_before = before_quota + before_used
 					total_after = after_quota + after_used
 
-					check_in_reward = total_after - total_before
+					check_in_reward = 0 if new_api_checkin else total_after - total_before
 					usage_increase = after_used - before_used
 					balance_change = after_quota - before_quota
 
@@ -578,6 +601,8 @@ async def main():
 				account_name = account.get_display_name(i)
 				status = '[SUCCESS]' if success else '[FAIL]'
 				account_result = f'{status} {account_name}'
+				if new_api_checkin:
+					account_result += f'\n{new_api_checkin.message}'
 				if user_info_after and user_info_after.get('success'):
 					account_result += f'\n{user_info_after["display"]}'
 				elif user_info_after:
