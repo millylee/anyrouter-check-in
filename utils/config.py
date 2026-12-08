@@ -8,6 +8,8 @@ import os
 from dataclasses import dataclass
 from typing import Dict, List, Literal
 
+NEW_API_CHECKIN_PATH = '/api/user/checkin'
+
 
 @dataclass
 class ProviderConfig:
@@ -86,7 +88,7 @@ class AppConfig:
 				name='anyrouter',
 				domain='https://anyrouter.top',
 				login_path='/login',
-				sign_in_path='/api/user/sign_in',
+				sign_in_path=NEW_API_CHECKIN_PATH,
 				user_info_path='/api/user/self',
 				api_user_key='new-api-user',
 				bypass_method='waf_cookies',
@@ -151,6 +153,7 @@ class AccountConfig:
 
 	cookies: dict | str | None
 	api_user: str | None = None
+	token: str | None = None
 	provider: str = 'anyrouter'
 	name: str | None = None
 	email: str | None = None
@@ -165,11 +168,16 @@ class AccountConfig:
 		return cls(
 			cookies=data.get('cookies'),
 			api_user=data.get('api_user'),
+			token=data.get('token'),
 			provider=provider,
 			name=name if name else None,
 			email=data.get('email'),
 			password=data.get('password'),
 		)
+
+	def has_access_token(self) -> bool:
+		"""是否配置了访问令牌登录"""
+		return bool(self.token)
 
 	def has_login_credentials(self) -> bool:
 		"""是否配置了邮箱密码登录"""
@@ -205,19 +213,19 @@ def load_accounts_config() -> list[AccountConfig] | None:
 				print(f'ERROR: Account {i + 1} configuration format is incorrect')
 				return None
 
-			if 'api_user' not in account_dict:
-				has_login = account_dict.get('email') and account_dict.get('password')
-				if not has_login:
-					print(
-						f'ERROR: Account {i + 1} missing required field (api_user) - only email+password login can omit it'
-					)
-					return None
-
-			has_cookies = 'cookies' in account_dict and account_dict['cookies']
+			has_token = bool(account_dict.get('token'))
 			has_login = account_dict.get('email') and account_dict.get('password')
 
-			if not has_cookies and not has_login:
-				print(f'ERROR: Account {i + 1} must have either cookies or email+password')
+			if 'api_user' not in account_dict and not (has_login or has_token):
+				print(
+					f'ERROR: Account {i + 1} missing required field (api_user) - only email+password or access token login can omit it'
+				)
+				return None
+
+			has_cookies = 'cookies' in account_dict and account_dict['cookies']
+
+			if not has_cookies and not has_login and not has_token:
+				print(f'ERROR: Account {i + 1} must have cookies, email+password, or an access token')
 				return None
 
 			if 'name' in account_dict and not account_dict['name']:
