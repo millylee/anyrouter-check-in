@@ -1,8 +1,10 @@
+import asyncio
 import json
 import sys
 from pathlib import Path
 
 import httpx
+import pytest
 
 project_root = Path(__file__).parent.parent
 sys.path.insert(0, str(project_root))
@@ -61,3 +63,58 @@ def test_run_check_in_requests_sends_bearer_token(monkeypatch):
 	assert success is True
 	assert seen_headers[0]['Authorization'] == 'Bearer pat_test'
 	assert seen_headers[-1]['Authorization'] == 'Bearer pat_test'
+
+
+def test_provider_defaults_keep_legacy_custom_and_explicit_paths(monkeypatch):
+	monkeypatch.setenv(
+		'PROVIDERS',
+		json.dumps(
+			{
+				'legacy': {'domain': 'https://legacy.example.com'},
+				'explicit': {'domain': 'https://explicit.example.com', 'sign_in_path': '/custom'},
+				'manual_disabled': {'domain': 'https://automatic.example.com', 'sign_in_path': None},
+			}
+		),
+	)
+	providers = AppConfig.load_from_env().providers
+	assert providers['legacy'].sign_in_path == '/api/user/sign_in'
+	assert providers['explicit'].sign_in_path == '/custom'
+	assert providers['manual_disabled'].sign_in_path is None
+	assert providers['anyrouter'].sign_in_path == '/api/user/checkin'
+	assert providers['agentrouter'].sign_in_path is None
+	assert ProviderConfig(name='legacy', domain='https://legacy.example.com').sign_in_path == '/api/user/sign_in'
+
+
+@pytest.mark.parametrize(
+	('status', 'body', 'expected'),
+	[
+		(200, {'success': True, 'data': {'quota_awarded': 500000}}, True),
+		(200, {'success': False, 'message': 'Already checked in today'}, True),
+		(401, {}, False),
+	],
+)
+def test_custom_token_without_cookies_reaches_http(monkeypatch, status, body, expected):
+	monkeypatch.delenv('CHECKIN_PROXY_URL', raising=False)
+	provider = ProviderConfig(name='test', domain='https://test.example.com', sign_in_path='/api/user/checkin')
+	account = AccountConfig(cookies=None, provider='test', token='pat_test')
+	requests: list[httpx.Request] = []
+
+	def respond(request: httpx.Request):
+		requests.append(request)
+		if request.method == 'POST':
+			return httpx.Response(status, json=body)
+		return httpx.Response(200, json={'success': True, 'data': {'quota': 0, 'used_quota': 0}})
+
+	client = httpx.Client(transport=httpx.MockTransport(respond))
+	monkeypatch.setattr(checkin.httpx, 'Client', lambda **kwargs: client)
+
+	success, _, _ = asyncio.run(checkin.check_in_account(account, 0, AppConfig(providers={'test': provider})))
+
+	assert success is expected
+	assert [(request.method, request.url.path) for request in requests] == [
+		('GET', '/api/user/self'),
+		('POST', '/api/user/checkin'),
+		('GET', '/api/user/self'),
+	]
+	assert all(request.headers['Authorization'] == 'Bearer pat_test' for request in requests)
+	assert all('Cookie' not in request.headers for request in requests)

@@ -106,7 +106,7 @@
 ]
 ```
 
-创建令牌时至少勾选：**个人资料 → 查看**（`profile:read`）与 **钱包 → 查看 + 编辑**（`wallet:write`，签到接口所需）。令牌走 `Authorization: Bearer`，`api_user` 可省略；过期时间建议选 1 年或永不过期。
+创建令牌时至少勾选：**个人资料 → 查看**（`profile:read`）与 **钱包 → 查看 + 编辑**（`wallet:write`，签到接口所需）。令牌走 `Authorization: Bearer`，`api_user` 可省略；建议使用专用、可撤销且设有过期时间的令牌。
 
 ### session cookies 登录
 
@@ -148,7 +148,7 @@
 - 可以在 Actions 页面查看详细的运行日志
 - 支持部分账号失败，只要有账号成功签到，整个任务就不会失败
 - 报 401 错误：优先改用 `token` 访问令牌登录；仍用 cookies 的请重新获取，理论 1 个月失效，但有 Bug，详见 [#6](https://github.com/millylee/anyrouter-check-in/issues/6)
-- 报 404 错误：站点已把签到接口从 `/api/user/sign_in` 改为 `/api/user/checkin`，本项目已同步，自定义 `PROVIDERS` 的需自行改 `sign_in_path`
+- 报 404 错误：内置 AnyRouter 已使用 `/api/user/checkin`。自定义站点仅在上游已升级时，才需要显式设置 `sign_in_path: "/api/user/checkin"`。
 - 请求 200，但出现 Error 1040（08004）：Too many connections，官方数据库问题，目前已修复，但遇到几次了，详见 [#7](https://github.com/millylee/anyrouter-check-in/issues/7)
 
 ## 配置示例
@@ -251,7 +251,7 @@
 
 - `domain` (必需)：服务商的域名
 - `login_path` (可选)：登录页面路径，默认为 `/login`（仅在 `bypass_method` 为 `"waf_cookies"` 时使用）
-- `sign_in_path` (可选)：签到 API 路径，默认为 `/api/user/checkin`（旧版 new-api 为 `/api/user/sign_in`）
+- `sign_in_path` (可选)：签到 API 路径。普通自定义站点默认为 `/api/user/sign_in`；内置 AnyRouter 默认为 `/api/user/checkin`；显式设置优先。
 - `user_info_path` (可选)：用户信息 API 路径，默认为 `/api/user/self`
 - `api_user_key` (可选)：API 用户标识请求头名称，默认为 `new-api-user`
 - `bypass_method` (可选)：WAF 绕过方法

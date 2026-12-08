@@ -402,7 +402,8 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		all_cookies = await prepare_cookies(account_name, provider_config, user_cookies)
 		auth_method = 'session cookies'
 
-	if not all_cookies:
+	# An empty cookie jar is valid for token-only accounts; None means preparation failed.
+	if all_cookies is None or (not all_cookies and not account.has_access_token()):
 		return False, None, None
 
 	print(f'[AUTH] {account_name}: Using auth method -> {auth_method}')
