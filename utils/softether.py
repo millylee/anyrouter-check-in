@@ -154,12 +154,12 @@ class Runtime:
 		self.state_dir = state_dir
 		self.runtime: Path | None = None
 		self.state: dict = {}
-		self.children: list[subprocess.Popen] = []
+		self.children: list[tuple[str, subprocess.Popen]] = []
 
 	def save(self) -> None:
 		write_private(self.state_dir / 'state.json', json.dumps(self.state))
 
-	def start(self, *args: str, env: dict | None = None) -> None:
+	def start(self, *args: str, label: str | None = None, env: dict | None = None) -> None:
 		child = subprocess.Popen(  # nosec B603 - Fixed tools or verified binaries, with argv and no shell.
 			args,
 			stdin=subprocess.DEVNULL,
@@ -168,15 +168,17 @@ class Runtime:
 			start_new_session=True,
 			env=env,
 		)
-		self.children.append(child)
+		self.children.append((label or Path(args[0]).name, child))
 		self.state['processes'].append([child.pid, process_birth(child.pid)])
 		self.save()
 
 	def wait(self, predicate, seconds: int, diagnostic: str) -> None:
 		deadline = time.monotonic() + seconds
 		while time.monotonic() < deadline:
-			if any(child.poll() is not None for child in self.children):
-				raise SetupError(f'{diagnostic}: a required process stopped')
+			for name, child in self.children:
+				code = child.poll()
+				if code is not None:
+					raise SetupError(f'{diagnostic}: {name} stopped (exit {code})')
 			if predicate():
 				return
 			time.sleep(1)
@@ -248,7 +250,7 @@ class Runtime:
 			'declare root\n{\n declare Config\n {\n  bool AllowRemoteConfig false\n  bool UseKeepConnect false\n }\n}\n',
 		)
 		write_private(root / 'account.vpn', profile)
-		self.start(str(client / 'vpnclient'), 'execsvc')
+		self.start(str(client / 'vpnclient'), 'execsvc', label='vpnclient')
 
 		def vpncmd(*args: str, check: bool = True):
 			return run(str(client / 'vpncmd'), '127.0.0.1:9930', '/CLIENT', '/CMD', *args, check=check)
@@ -314,7 +316,23 @@ class Runtime:
 		hook.chmod(0o700)
 		print('[INFO] Connecting imported profile and waiting for VPN DHCP/DNS...', flush=True)
 		vpncmd('AccountConnect', ACCOUNT)
-		self.start('ip', 'netns', 'exec', ns, 'udhcpc', '-f', '-i', 'vpn0', '-s', str(hook), '-t', '5', '-T', '3')
+		self.start(
+			'ip',
+			'netns',
+			'exec',
+			ns,
+			'udhcpc',
+			'-f',
+			'-i',
+			'vpn0',
+			'-s',
+			str(hook),
+			'-t',
+			'5',
+			'-T',
+			'3',
+			label='udhcpc',
+		)
 		self.wait(
 			lambda: (root / 'lease.ready').exists(),
 			120,
@@ -324,16 +342,35 @@ class Runtime:
 		write_private(
 			proxy_config,
 			f'Port {port}\nListen 127.0.0.1\nTimeout 30\nMaxClients 64\n'
-			'Allow 127.0.0.1\nUser nobody\nGroup nogroup\nLogFile "/dev/null"\nLogLevel Error\n'
+			'Allow 127.0.0.1\nUser nobody\nGroup nogroup\nLogLevel Error\n'
 			'DisableViaHeader Yes\n',
 		)
-		self.start('ip', 'netns', 'exec', ns, 'tinyproxy', '-d', '-c', str(proxy_config))
+		# Copy the system binary into our private runtime directory so Ubuntu 26.04+'s
+		# /etc/apparmor.d/tinyproxy daemon profile does not block reading proxy_config.
+		tinyproxy_src = shutil.which('tinyproxy')
+		if not tinyproxy_src:
+			raise SetupError('tinyproxy binary not found')
+		tinyproxy_bin = root / 'tinyproxy'
+		shutil.copy2(tinyproxy_src, tinyproxy_bin)
+		self.start('ip', 'netns', 'exec', ns, str(tinyproxy_bin), '-d', '-c', str(proxy_config), label='tinyproxy')
 		unix_socket = root / 'proxy.sock'
 		self.start(
-			'ip', 'netns', 'exec', ns, 'socat', f'UNIX-LISTEN:{unix_socket},fork,mode=0600', f'TCP4:127.0.0.1:{port}'
+			'ip',
+			'netns',
+			'exec',
+			ns,
+			'socat',
+			f'UNIX-LISTEN:{unix_socket},fork,mode=0600',
+			f'TCP4:127.0.0.1:{port}',
+			label='socat-ns',
 		)
 		self.wait(unix_socket.exists, 10, 'SoftEther Unix relay did not start')
-		self.start('socat', f'TCP4-LISTEN:{port},bind=127.0.0.1,reuseaddr,fork', f'UNIX-CONNECT:{unix_socket}')
+		self.start(
+			'socat',
+			f'TCP4-LISTEN:{port},bind=127.0.0.1,reuseaddr,fork',
+			f'UNIX-CONNECT:{unix_socket}',
+			label='socat-host',
+		)
 		self.wait(
 			lambda: (
 				run(
