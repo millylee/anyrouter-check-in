@@ -1,5 +1,6 @@
 import sys
 from types import SimpleNamespace
+from typing import TYPE_CHECKING, cast
 
 import pytest
 
@@ -11,6 +12,9 @@ from utils.browser import (
 	load_browser_login_settings,
 	verify_browser_login,
 )
+
+if TYPE_CHECKING:
+	from playwright.async_api import Page
 
 
 def test_browser_login_settings_records_profile_persistence(monkeypatch, tmp_path):
@@ -141,7 +145,8 @@ async def test_browser_auth_capture_handles_new_api_v1_login_and_dashboard():
 		async def json(self):
 			return self._payload
 
-	page = FakePage('https://anyrouter.top/dashboard', [{'name': 'new_api_refresh', 'value': 'sid.secret'}])
+	fake_page = FakePage('https://anyrouter.top/dashboard', [{'name': 'new_api_refresh', 'value': 'sid.secret'}])
+	page = cast('Page', fake_page)
 	assert await is_logged_in(page) is True
 	assert await has_session_cookie(page) is True
 
@@ -154,7 +159,7 @@ async def test_browser_auth_capture_handles_new_api_v1_login_and_dashboard():
 			'data': {'access_token': 'jwt_login', 'user': {'id': 99, 'username': 'bob'}},
 		},
 	)
-	for listener in list(page.listeners):
+	for listener in list(fake_page.listeners):
 		await listener(resp)
 
 	profile = await verify_browser_login(page, 'https://anyrouter.top/dashboard', 5000, capture=capture)
@@ -162,7 +167,7 @@ async def test_browser_auth_capture_handles_new_api_v1_login_and_dashboard():
 
 	assert profile == {'id': 99, 'username': 'bob'}
 	assert capture.access_token == 'jwt_login'
-	assert page.goto_calls == []
+	assert fake_page.goto_calls == []
 
 
 @pytest.mark.asyncio
