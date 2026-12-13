@@ -3,7 +3,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from utils.browser import launch_login_context, load_browser_login_settings
+from utils.browser import (
+	BrowserAuthCapture,
+	has_session_cookie,
+	is_logged_in,
+	launch_login_context,
+	load_browser_login_settings,
+	verify_browser_login,
+)
 
 
 def test_browser_login_settings_records_profile_persistence(monkeypatch, tmp_path):
@@ -98,3 +105,128 @@ async def test_launch_login_context_closes_browser_for_ephemeral_context(monkeyp
 	assert context.closed is True
 	assert browser.closed is True
 	assert not settings.profile_dir.exists()
+
+
+@pytest.mark.asyncio
+async def test_browser_auth_capture_handles_new_api_v1_login_and_dashboard():
+	class FakePage:
+		def __init__(self, url: str, cookies: list[dict]):
+			self.url = url
+			self.listeners: list = []
+			self.goto_calls: list[str] = []
+			self.context = SimpleNamespace(cookies=self._get_cookies)
+			self._cookies = cookies
+
+		async def _get_cookies(self):
+			return self._cookies
+
+		def on(self, event, cb):
+			if event == 'response':
+				self.listeners.append(cb)
+
+		def remove_listener(self, event, cb):
+			if event == 'response' and cb in self.listeners:
+				self.listeners.remove(cb)
+
+		async def goto(self, url, **kwargs):
+			self.goto_calls.append(url)
+
+	class FakeResponse:
+		def __init__(self, url: str, status: int, payload: dict):
+			self.url = url
+			self.status = status
+			self._payload = payload
+			self.request = SimpleNamespace(headers={})
+
+		async def json(self):
+			return self._payload
+
+	page = FakePage('https://anyrouter.top/dashboard', [{'name': 'new_api_refresh', 'value': 'sid.secret'}])
+	assert await is_logged_in(page) is True
+	assert await has_session_cookie(page) is True
+
+	capture = BrowserAuthCapture(page)
+	resp = FakeResponse(
+		'https://anyrouter.top/api/user/login?turnstile=',
+		200,
+		{
+			'success': True,
+			'data': {'access_token': 'jwt_login', 'user': {'id': 99, 'username': 'bob'}},
+		},
+	)
+	for listener in list(page.listeners):
+		await listener(resp)
+
+	profile = await verify_browser_login(page, 'https://anyrouter.top/dashboard', 5000, capture=capture)
+	capture.detach()
+
+	assert profile == {'id': 99, 'username': 'bob'}
+	assert capture.access_token == 'jwt_login'
+	assert page.goto_calls == []
+
+
+@pytest.mark.asyncio
+async def test_is_logged_in_ignores_dashboard_in_redirect_query():
+	page = SimpleNamespace(url='https://anyrouter.top/sign-in?redirect=%2Fdashboard')
+	assert await is_logged_in(page) is False  # type: ignore[arg-type]
+
+	page2 = SimpleNamespace(url='https://anyrouter.top/sign-in?redirect=/dashboard')
+	assert await is_logged_in(page2) is False  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_legacy_login_without_access_token_still_verifies_user_self():
+	class FakePage:
+		def __init__(self):
+			self.url = 'https://agentrouter.org/login'
+			self.listeners: list = []
+			self.goto_calls: list[str] = []
+
+		def on(self, event, cb):
+			if event == 'response':
+				self.listeners.append(cb)
+
+		def remove_listener(self, event, cb):
+			if event == 'response' and cb in self.listeners:
+				self.listeners.remove(cb)
+
+		async def goto(self, url, **kwargs):
+			self.goto_calls.append(url)
+			self.url = url
+			for listener in list(self.listeners):
+				await listener(
+					SimpleNamespace(
+						url='https://agentrouter.org/api/user/self',
+						status=200,
+						request=SimpleNamespace(headers={}),
+						json=self._self_json,
+					)
+				)
+
+		async def wait_for_load_state(self, state, **kwargs):
+			return None
+
+		async def _self_json(self):
+			return {'success': True, 'data': {'id': 7, 'username': 'legacy'}}
+
+	async def _legacy_login_json():
+		return {'success': True, 'data': {'id': 7, 'username': 'legacy'}}
+
+	page = FakePage()
+	capture = BrowserAuthCapture(page)  # type: ignore[arg-type]
+	for listener in list(page.listeners):
+		await listener(
+			SimpleNamespace(
+				url='https://agentrouter.org/api/user/login',
+				status=200,
+				request=SimpleNamespace(headers={}),
+				json=_legacy_login_json,
+			)
+		)
+	assert capture.user_profile is None
+	assert capture.access_token is None
+
+	profile = await verify_browser_login(page, 'https://agentrouter.org/console', 5000, capture=capture)  # type: ignore[arg-type]
+	capture.detach()
+	assert profile == {'id': 7, 'username': 'legacy'}
+	assert page.goto_calls == ['https://agentrouter.org/console']

@@ -6,6 +6,9 @@ from typing import Literal
 
 import httpx
 
+NEW_API_AUTH_REFRESH_PATH = '/api/user/auth/refresh'
+NEW_API_REFRESH_COOKIE_NAME = 'new_api_refresh'
+
 
 @dataclass(frozen=True)
 class CheckinResult:
@@ -87,6 +90,29 @@ def _read_award(payload: dict) -> tuple[str, int] | None:
 	except ValueError:
 		return None
 	return None
+
+
+def exchange_refresh_cookie(client: httpx.Client, provider_domain: str) -> tuple[str | None, str]:
+	"""Exchange a New API v1.0 new_api_refresh cookie for a short-lived Bearer access token."""
+	domain = provider_domain.rstrip('/')
+	url = f'{domain}{NEW_API_AUTH_REFRESH_PATH}'
+	headers = {
+		'Accept': 'application/json',
+		'Origin': domain,
+		'Referer': f'{domain}/',
+	}
+	try:
+		response = client.post(url, headers=headers)
+	except httpx.RequestError as error:
+		return None, f'无法刷新会话令牌 ({type(error).__name__})'
+	payload, reason = _read_response(response)
+	if payload is None:
+		return None, reason
+	data = payload.get('data')
+	access_token = data.get('access_token') if isinstance(data, dict) else None
+	if not isinstance(access_token, str) or not access_token.strip():
+		return None, '刷新接口未返回有效的 access_token'
+	return access_token.strip(), ''
 
 
 def execute_new_api_checkin(client: httpx.Client, url: str, headers: dict) -> CheckinResult:

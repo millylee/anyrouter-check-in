@@ -18,7 +18,28 @@ def test_builtin_anyrouter_uses_checkin_endpoint(monkeypatch):
 
 	config = AppConfig.load_from_env()
 
+	assert config.providers['anyrouter'].login_path == '/sign-in'
+	assert config.providers['anyrouter'].console_path == '/dashboard'
 	assert config.providers['anyrouter'].sign_in_path == '/api/user/checkin'
+
+
+def test_refresh_cookie_account_does_not_require_api_user(monkeypatch):
+	monkeypatch.setenv(
+		'ANYROUTER_ACCOUNTS',
+		json.dumps(
+			[
+				{'name': 'refresh-dict', 'cookies': {'new_api_refresh': 'sid.secret'}},
+				{'name': 'refresh-str', 'cookies': 'new_api_refresh=sid.secret'},
+			]
+		),
+	)
+
+	accounts = load_accounts_config()
+
+	assert accounts is not None
+	assert len(accounts) == 2
+	assert accounts[0].api_user is None
+	assert accounts[1].api_user is None
 
 
 def test_access_token_account_does_not_require_api_user(monkeypatch):
@@ -165,3 +186,83 @@ def test_new_api_pat_via_account_entry_point(monkeypatch, scenario, state, reque
 	assert after['new_api_checkin'].state == state
 	assert 'secret body' not in after['new_api_checkin'].message
 	assert requests == requests_expected
+
+
+def test_new_api_refresh_cookie_exchanges_for_bearer_token(monkeypatch):
+	monkeypatch.delenv('CHECKIN_PROXY_URL', raising=False)
+	monkeypatch.delenv('PROVIDERS', raising=False)
+	account = AccountConfig(cookies={'new_api_refresh': 'sid.secret'}, provider='anyrouter')
+	calls: list[str] = []
+
+	async def fake_waf_cookies(_name, _provider, user_cookies):
+		return {'acw_tc': 'waf', 'cdn_sec_tc': 'waf', 'acw_sc__v2': 'waf', **user_cookies}
+
+	def respond(request: httpx.Request):
+		if request.url.path == '/api/user/auth/refresh':
+			calls.append('refresh')
+			assert request.method == 'POST'
+			assert request.headers['Origin'] == 'https://anyrouter.top'
+			assert request.headers['Referer'] == 'https://anyrouter.top/'
+			assert 'new_api_refresh=sid.secret' in request.headers.get('Cookie', '')
+			return httpx.Response(
+				200,
+				json={
+					'success': True,
+					'data': {'access_token': 'jwt_refreshed', 'user': {'id': 42, 'username': 'alice'}},
+				},
+			)
+		assert request.headers['Authorization'] == 'Bearer jwt_refreshed'
+		assert 'New-Api-User' not in request.headers
+		if request.url.path == '/api/user/self':
+			calls.append('profile')
+			return httpx.Response(200, json={'success': True, 'data': {'quota': 500000, 'used_quota': 0}})
+		assert request.url.path == '/api/user/checkin'
+		if request.method == 'GET':
+			calls.append('status')
+			return httpx.Response(
+				200, json={'success': True, 'data': {'enabled': True, 'stats': {'checked_in_today': True}}}
+			)
+		raise AssertionError(f'Unexpected {request.method} {request.url.path}')
+
+	client = httpx.Client(transport=httpx.MockTransport(respond))
+	monkeypatch.setattr(checkin.httpx, 'Client', lambda **kwargs: client)
+	monkeypatch.setattr(checkin, 'prepare_cookies', fake_waf_cookies)
+
+	success, _, after = asyncio.run(checkin.check_in_account(account, 0, AppConfig.load_from_env()))
+
+	assert success is True
+	assert after['new_api_checkin'].state == 'already_checked'
+	assert calls == ['refresh', 'profile', 'status']
+
+
+def test_new_api_browser_login_passes_captured_access_token(monkeypatch):
+	monkeypatch.delenv('CHECKIN_PROXY_URL', raising=False)
+	monkeypatch.delenv('PROVIDERS', raising=False)
+	account = AccountConfig(cookies=None, provider='anyrouter', email='a@example.com', password='pw')
+	seen_auth: list[str] = []
+
+	async def fake_login(*args, **kwargs):
+		return checkin.BrowserLoginResult(
+			cookies={'acw_tc': 'waf', 'new_api_refresh': 'sid.rotated'},
+			api_user='7',
+			access_token='jwt_from_login',
+		)
+
+	def respond(request: httpx.Request):
+		seen_auth.append(request.headers.get('Authorization', ''))
+		assert 'New-Api-User' not in request.headers
+		if request.url.path == '/api/user/self':
+			return httpx.Response(200, json={'success': True, 'data': {'quota': 500000, 'used_quota': 0}})
+		return httpx.Response(
+			200, json={'success': True, 'data': {'enabled': True, 'stats': {'checked_in_today': True}}}
+		)
+
+	client = httpx.Client(transport=httpx.MockTransport(respond))
+	monkeypatch.setattr(checkin.httpx, 'Client', lambda **kwargs: client)
+	monkeypatch.setattr(checkin, 'login_with_credentials', fake_login)
+
+	success, _, after = asyncio.run(checkin.check_in_account(account, 0, AppConfig.load_from_env()))
+
+	assert success is True
+	assert after['new_api_checkin'].state == 'already_checked'
+	assert seen_auth == ['Bearer jwt_from_login', 'Bearer jwt_from_login']

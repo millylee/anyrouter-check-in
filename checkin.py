@@ -20,6 +20,7 @@ from cloakbrowser import launch_async
 from dotenv import load_dotenv
 
 from utils.browser import (
+	BrowserAuthCapture,
 	BrowserLoginResult,
 	has_session_cookie,
 	is_logged_in,
@@ -35,7 +36,12 @@ from utils.browser import (
 )
 from utils.config import NEW_API_CHECKIN_PATH, AccountConfig, AppConfig, load_accounts_config
 from utils.debug import debug_print, is_debug_enabled
-from utils.newapi import CheckinResult, execute_new_api_checkin
+from utils.newapi import (
+	NEW_API_REFRESH_COOKIE_NAME,
+	CheckinResult,
+	exchange_refresh_cookie,
+	execute_new_api_checkin,
+)
 from utils.notify import notify
 from utils.proxy import get_playwright_proxy, get_proxy_server
 
@@ -176,9 +182,11 @@ async def login_with_credentials(
 		return None
 
 	page = None
+	capture = None
 	try:
 		page = await context.new_page()
 		await prepare_browser_page(page)
+		capture = BrowserAuthCapture(page)
 		await navigate_login_page(
 			page,
 			login_url,
@@ -202,15 +210,16 @@ async def login_with_credentials(
 		else:
 			print(f'[INFO] {account_name}: Browser profile already logged in')
 
-		console_url = f'{provider_config.domain}/console'
-		user_profile = await verify_browser_login(page, console_url, timeout_ms)
+		console_url = f'{provider_config.domain}{provider_config.console_path}'
+		user_profile = await verify_browser_login(page, console_url, timeout_ms, capture=capture)
 		if not user_profile:
 			cookies = await context.cookies()
 			cookie_names = [c.get('name') for c in cookies if c.get('name')]
-			print(f'[FAILED] {account_name}: Login failed - /api/user/self not verified')
+			print(f'[FAILED] {account_name}: Login failed - user session not verified')
 			debug_print(f'[INFO] {account_name}: Current URL: {page.url}')
 			debug_print(f'[INFO] {account_name}: Got cookies: {cookie_names}')
 			await save_login_screenshot(page, provider_name, account_name, 'not-authenticated')
+			capture.detach()
 			await context.close()
 			return None
 
@@ -219,16 +228,22 @@ async def login_with_credentials(
 			cookie.get('name'): cookie.get('value') for cookie in cookies if cookie.get('name') and cookie.get('value')
 		}
 		api_user = str(user_profile['id']) if user_profile.get('id') is not None else None
+		access_token = capture.access_token
 
 		success_msg = f'[SUCCESS] {account_name}: Login successful, got {len(all_cookies)} cookies'
+		if access_token:
+			success_msg += ' + access_token'
 		if is_debug_enabled() and api_user:
 			success_msg += f', api_user={api_user}'
 		print(success_msg)
+		capture.detach()
 		await context.close()
-		return BrowserLoginResult(cookies=all_cookies, api_user=api_user)
+		return BrowserLoginResult(cookies=all_cookies, api_user=api_user, access_token=access_token)
 
 	except Exception as e:
 		print(f'[FAILED] {account_name}: Error during login: {e}')
+		if capture is not None:
+			capture.detach()
 		if page is not None:
 			await save_login_screenshot(page, provider_name, account_name, 'login-error')
 		await context.close()
@@ -370,6 +385,7 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 	# 访问令牌优先（不依赖浏览器会话，不受 session 过期影响）
 	all_cookies: dict | None = None
 	resolved_api_user: str | None = None
+	resolved_access_token: str | None = None
 	auth_method = None
 	if account.has_access_token():
 		print(f'[INFO] {account_name}: Attempting access token login (priority)...')
@@ -394,6 +410,7 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		if login_result:
 			all_cookies = login_result.cookies
 			resolved_api_user = login_result.api_user
+			resolved_access_token = login_result.access_token
 			auth_method = 'email/password'
 		else:
 			print(f'[FAILED] {account_name}: Email/password login failed, will not use stale session cookies')
@@ -419,7 +436,7 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		provider_config,
 		api_user_override=resolved_api_user,
 		use_proxy=provider_config.use_proxy,
-		token=account.token,
+		token=account.token or resolved_access_token,
 	)
 
 
@@ -465,6 +482,14 @@ def run_check_in_requests(
 			}
 			if is_new_api:
 				headers = {'Accept': 'application/json'}
+				if not token and all_cookies.get(NEW_API_REFRESH_COOKIE_NAME):
+					refreshed_token, refresh_error = exchange_refresh_cookie(client, provider_domain)
+					if refreshed_token:
+						token = refreshed_token
+					else:
+						result = CheckinResult('failed', f'刷新会话令牌失败，未发送签到请求。{refresh_error}')
+						print(f'[FAILED] {account_name}: {result.message}')
+						return False, None, {'new_api_checkin': result}
 
 			api_user = api_user_override or account.api_user
 			if api_user and not (is_new_api and token):
