@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from utils.softether import SetupError, dhcp_lease, prepare_profile, process_info
+from utils.softether import Runtime, SetupError, dhcp_lease, prepare_profile, process_info
 
 PROFILE = """# SoftEther VPN Client connection setting
 declare root
@@ -107,6 +107,18 @@ def test_cleanup_process_identity_handles_spaces_parentheses_and_zombies(monkeyp
 	fields = [state, '1', '42', *(['0'] * 16), '1234']
 	monkeypatch.setattr(Path, 'read_text', lambda self: '99 (name with ) spaces) ' + ' '.join(fields))
 	assert process_info(99) == expected
+
+
+def test_runtime_wait_reports_stopped_process_label_and_exit_code(tmp_path):
+	runtime = Runtime(tmp_path)
+
+	class ExitedChild:
+		def poll(self):
+			return 78
+
+	runtime.children.append(('tinyproxy', ExitedChild()))  # type: ignore[arg-type]
+	with pytest.raises(SetupError, match=r'SoftEther Unix relay did not start: tinyproxy stopped \(exit 78\)'):
+		runtime.wait(lambda: False, 5, 'SoftEther Unix relay did not start')
 
 
 @pytest.mark.skipif(os.name == 'nt' or not shutil.which('bash'), reason='requires POSIX bash')
