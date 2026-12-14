@@ -10,8 +10,10 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 from utils.debug import debug_print, is_debug_enabled
+from utils.newapi import NEW_API_AUTH_REFRESH_PATH, NEW_API_REFRESH_COOKIE_NAME
 from utils.popups import dismiss_popups, setup_popup_guard
 from utils.proxy import get_playwright_proxy
 
@@ -35,6 +37,8 @@ LOGIN_PAGE_READY_SELECTORS = (
 	'.semi-card button:has(.semi-icon-mail)',
 	'.semi-card',
 	'button:has(.semi-icon-mail)',
+	'input[name="username"]',
+	'form button[type="submit"]',
 )
 LOGIN_FORM_SELECTOR = 'form.semi-form'
 USERNAME_SELECTORS = ('#username', 'input[name="username"]', 'input[name="email"]', 'input[type="email"]')
@@ -43,9 +47,10 @@ SUBMIT_SELECTORS = (
 	f'{LOGIN_FORM_SELECTOR} button[type="submit"]',
 	'button[type="submit"]',
 )
-SESSION_COOKIE_NAME = 'session'
+SESSION_COOKIE_NAMES = ('session', NEW_API_REFRESH_COOKIE_NAME, 'new_api_has_session')
 USER_SELF_API_SUFFIX = '/api/user/self'
-CONSOLE_PATH = '/console'
+AUTH_LOGIN_API_SUFFIX = '/api/user/login'
+CONSOLE_PATHS = ('/console', '/dashboard')
 DEFAULT_SCREENSHOT_DIR = 'checkin_screenshots'
 DEFAULT_TIMEOUT_MS = 60_000
 _pending_notify_screenshots: list[Path] = []
@@ -79,8 +84,13 @@ _SITE_READY_JS = f"""() => {{
 		const rect = wafBlockers.getBoundingClientRect?.();
 		if (rect && rect.width > 0 && rect.height > 0) return false;
 	}}
-	if (/\\/login/.test(location.pathname)) {{
-		return countVisible('.semi-card') > 0 || countVisible('#username') > 0 || countVisible('button') >= 2;
+	if (/\\/(login|sign-in|signin)/.test(location.pathname)) {{
+		return (
+			countVisible('.semi-card') > 0 ||
+			countVisible('#username') > 0 ||
+			countVisible('input[name="username"]') > 0 ||
+			countVisible('button') >= 2
+		);
 	}}
 	return countVisible('a') > 0 || countVisible('button') > 0;
 }}"""
@@ -90,7 +100,12 @@ _LOGIN_SHELL_READY_JS = f"""() => {{
 	const text = document.body?.innerText || '';
 	const blocked = /请进行验证|为了更好的访问体验|访问受限|Access denied|verify you are human/i.test(text);
 	if (blocked) return false;
-	return countVisible('.semi-card') > 0 || countVisible('#username') > 0 || countVisible('button') >= 2;
+	return (
+		countVisible('.semi-card') > 0 ||
+		countVisible('#username') > 0 ||
+		countVisible('input[name="username"]') > 0 ||
+		countVisible('button') >= 2
+	);
 }}"""
 
 _OPEN_EMAIL_FORM_JS = """() => {
@@ -143,6 +158,7 @@ _OPEN_EMAIL_FORM_JS = """() => {
 class BrowserLoginResult:
 	cookies: dict[str, str]
 	api_user: str | None = None
+	access_token: str | None = None
 
 
 @dataclass(frozen=True)
@@ -327,9 +343,7 @@ async def navigate_login_page(
 	account_name: str = '',
 ) -> None:
 	"""预热站点、导航登录页并等待 SPA 渲染完成。"""
-	from urllib.parse import urlparse
-
-	parsed = urlparse(login_url)
+	parsed = urlsplit(login_url)
 	base_url = f'{parsed.scheme}://{parsed.netloc}/'
 	attempt_timeout = min(timeout_ms, 60_000)
 
@@ -369,44 +383,128 @@ async def navigate_login_page(
 
 async def has_session_cookie(page: Page) -> bool:
 	cookies = await page.context.cookies()
-	return any(c.get('name') == SESSION_COOKIE_NAME and c.get('value') for c in cookies)
+	return any(c.get('name') in SESSION_COOKIE_NAMES and c.get('value') for c in cookies)
 
 
 def _extract_user_profile(payload: object) -> dict | None:
-	if not isinstance(payload, dict):
+	if not isinstance(payload, dict) or payload.get('success') is False:
 		return None
 	data = payload.get('data')
-	if payload.get('success') is True and isinstance(data, dict) and data.get('id'):
-		return data
+	if payload.get('success') is True and isinstance(data, dict):
+		if data.get('id'):
+			return data
+		nested_user = data.get('user')
+		if isinstance(nested_user, dict) and nested_user.get('id'):
+			return nested_user
 	if payload.get('id'):
 		return payload
 	return None
 
 
-async def _parse_user_self_response(response) -> dict | None:
-	if USER_SELF_API_SUFFIX not in response.url or response.status != 200:
+def _extract_access_token(payload: object) -> str | None:
+	if not isinstance(payload, dict) or payload.get('success') is not True:
 		return None
-	try:
-		payload = await response.json()
-	except Exception:  # nosec B110
+	data = payload.get('data')
+	if not isinstance(data, dict):
 		return None
-	return _extract_user_profile(payload)
+	token = data.get('access_token')
+	if isinstance(token, str) and token.strip():
+		return token.strip()
+	return None
 
 
-async def is_logged_in(page: Page) -> bool:
-	"""快速判断：是否在 /console，或仍停留在登录页。"""
-	url = page.url.lower()
-	if CONSOLE_PATH in url:
-		return True
-	if '/login' in url or '/signin' in url or '/sign-in' in url:
-		return False
+def _extract_bearer_token_from_response(response) -> str | None:
+	request = getattr(response, 'request', None)
+	headers = getattr(request, 'headers', None)
+	if not isinstance(headers, dict):
+		return None
+	for key, value in headers.items():
+		if key.lower() == 'authorization' and isinstance(value, str):
+			parts = value.strip().split(None, 1)
+			if len(parts) == 2 and parts[0].lower() == 'bearer' and parts[1].strip():
+				return parts[1].strip()
+	return None
 
-	try:
-		if await page.locator('.semi-card button:has(.semi-icon-mail)').first.is_visible():
-			return False
-	except Exception:  # nosec B110
-		pass
-	return False
+
+def _origin(url: str) -> tuple[str, str | None, int | None]:
+	parts = urlsplit(url)
+	port = parts.port if parts.port is not None else {'https': 443, 'http': 80}.get(parts.scheme)
+	return parts.scheme, parts.hostname, port
+
+
+def _is_console_url(url: str, console_url: str | None = None) -> bool:
+	path = urlsplit(url).path.rstrip('/')
+	if console_url is None:
+		return any(path == p or path.startswith(f'{p}/') for p in CONSOLE_PATHS)
+	target = urlsplit(console_url).path.rstrip('/')
+	return _origin(url) == _origin(console_url) and (path == target or bool(target and path.startswith(f'{target}/')))
+
+
+class BrowserAuthCapture:
+	"""监听浏览器中的登录/刷新/用户信息响应，提取用户资料与短期 Bearer access_token。"""
+
+	def __init__(self, page: Page, console_url: str, user_info_path: str = USER_SELF_API_SUFFIX) -> None:
+		self._page = page
+		self.console_url = console_url
+		self._origin = _origin(console_url)
+		self._user_info_path = urlsplit(user_info_path).path.rstrip('/')
+		self.login_rejected = False
+		self.user_profile: dict | None = None
+		self.access_token: str | None = None
+		self.verified = asyncio.Event()
+		self._page.on('response', self._on_response)
+
+	async def _on_response(self, response) -> None:
+		if self.login_rejected or _origin(response.url) != self._origin:
+			return
+		path = urlsplit(response.url).path.rstrip('/')
+		if path not in (self._user_info_path, AUTH_LOGIN_API_SUFFIX, NEW_API_AUTH_REFRESH_PATH):
+			return
+		is_login = path == AUTH_LOGIN_API_SUFFIX
+		if is_login and response.status >= 400:
+			self._reject_login()
+			return
+		if response.status != 200:
+			return
+		# 登录表单仍在显示时，后台刷新可能属于上一个账号。
+		if not is_login and not _is_console_url(self._page.url, self.console_url):
+			return
+		try:
+			payload = await response.json()
+		except Exception:  # nosec B110
+			return
+		if is_login and isinstance(payload, dict) and payload.get('success') is False:
+			self._reject_login()
+			return
+		profile = _extract_user_profile(payload)
+		if self.login_rejected or not profile:
+			return
+		if path == self._user_info_path:
+			token = _extract_bearer_token_from_response(response)
+		else:
+			token = _extract_access_token(payload)
+			if not token:  # 旧版登录仍需要控制台返回用户资料。
+				return
+		if self.user_profile and str(self.user_profile['id']) != str(profile['id']):
+			self._reject_login()
+			return
+		self.user_profile = profile
+		self.access_token = token or self.access_token
+		self.verified.set()
+
+	def _reject_login(self) -> None:
+		self.login_rejected = True
+		self.user_profile = None
+		self.access_token = None
+		self.verified.set()
+
+	def detach(self) -> None:
+		self._page.remove_listener('response', self._on_response)
+
+
+async def is_logged_in(page: Page, console_url: str | None = None) -> bool:
+	"""只匹配控制台路径，不使用登录页的重定向参数。"""
+	return _is_console_url(page.url, console_url)
 
 
 async def wait_for_session_cookie(page: Page, timeout_ms: int = SESSION_WAIT_TIMEOUT_MS) -> bool:
@@ -418,58 +516,65 @@ async def wait_for_session_cookie(page: Page, timeout_ms: int = SESSION_WAIT_TIM
 	return False
 
 
-async def wait_for_logged_in(page: Page, timeout_ms: int = SESSION_WAIT_TIMEOUT_MS) -> bool:
+async def wait_for_logged_in(
+	page: Page, timeout_ms: int = SESSION_WAIT_TIMEOUT_MS, *, capture: BrowserAuthCapture | None = None
+) -> bool:
 	deadline = time.monotonic() + timeout_ms / 1000
 	while time.monotonic() < deadline:
-		if await is_logged_in(page):
+		if capture and capture.verified.is_set():
+			return not capture.login_rejected
+		if await is_logged_in(page, capture.console_url if capture else None):
 			return True
 		await asyncio.sleep(0.5)
 	return False
 
 
-async def verify_browser_login(page: Page, console_url: str, timeout_ms: int) -> dict | None:
-	"""跳转 /console 并拦截 /api/user/self，用浏览器会话确认登录用户。"""
+async def verify_browser_login(
+	page: Page,
+	console_url: str,
+	timeout_ms: int,
+	*,
+	capture: BrowserAuthCapture | None = None,
+) -> dict | None:
+	"""跳转控制台并拦截 /api/user/self 或 /api/user/auth/refresh，用浏览器会话确认登录用户。"""
 	verify_timeout = min(timeout_ms, SESSION_WAIT_TIMEOUT_MS)
-	captured_profile: dict | None = None
-	verified = asyncio.Event()
+	owns_capture = capture is None
+	active_capture = capture if capture is not None else BrowserAuthCapture(page, console_url)
 
-	async def on_response(response) -> None:
-		nonlocal captured_profile
-		if captured_profile is not None:
-			return
-		profile = await _parse_user_self_response(response)
-		if profile:
-			captured_profile = profile
-			verified.set()
-
-	page.on('response', on_response)
 	try:
-		print(f'[INFO] Verifying login via {console_url} and {USER_SELF_API_SUFFIX}')
-		await page.goto(console_url, wait_until='load', timeout=min(timeout_ms, 60_000))
-		try:
-			await page.wait_for_load_state('networkidle', timeout=20_000)
-		except Exception:  # nosec B110
-			pass
-
-		if captured_profile is None:
+		if active_capture.login_rejected:
+			return None
+		if active_capture.user_profile is not None and active_capture.access_token is not None:
+			print('[INFO] Login already verified from browser auth response')
+		else:
+			print(f'[INFO] Verifying login via {console_url}')
+			await page.goto(console_url, wait_until='load', timeout=min(timeout_ms, 60_000))
 			try:
-				await asyncio.wait_for(verified.wait(), timeout=verify_timeout / 1000)
-			except TimeoutError:
+				await page.wait_for_load_state('networkidle', timeout=20_000)
+			except Exception:  # nosec B110
 				pass
-	finally:
-		page.remove_listener('response', on_response)
 
+			if active_capture.user_profile is None:
+				try:
+					await asyncio.wait_for(active_capture.verified.wait(), timeout=verify_timeout / 1000)
+				except TimeoutError:
+					pass
+	finally:
+		if owns_capture:
+			active_capture.detach()
+
+	captured_profile = active_capture.user_profile
 	if captured_profile:
 		if is_debug_enabled():
 			user_id = captured_profile.get('id')
 			username = captured_profile.get('username', '')
-			print(f'[INFO] Login verified via {USER_SELF_API_SUFFIX}: id={user_id}, username={username}')
+			print(f'[INFO] Login verified: id={user_id}, username={username}')
 		else:
 			print('[INFO] Login verified')
 		return captured_profile
 
-	if CONSOLE_PATH in page.url.lower():
-		print(f'[WARN] Reached {CONSOLE_PATH} but {USER_SELF_API_SUFFIX} returned no user profile')
+	if _is_console_url(page.url, console_url):
+		print('[WARN] Reached console but auth verification returned no user profile')
 	else:
 		debug_print(f'[WARN] Login verification failed: current URL={page.url}')
 		print('[WARN] Login verification failed')
@@ -737,7 +842,7 @@ async def fill_email_credentials(page: Page, email: str, password: str, timeout_
 	await _set_input_value(password_input, password, action_timeout)
 
 
-async def submit_login_form(page: Page, timeout_ms: int) -> None:
+async def submit_login_form(page: Page, timeout_ms: int, *, capture: BrowserAuthCapture | None = None) -> None:
 	action_timeout = min(timeout_ms, FORM_ACTION_TIMEOUT_MS)
 	submit = await _first_visible_locator(page, SUBMIT_SELECTORS)
 	if not submit:
@@ -757,7 +862,8 @@ async def submit_login_form(page: Page, timeout_ms: int) -> None:
 		await submit.click(force=True, timeout=action_timeout)
 	await _wait_for_optional_load_state(page, 'domcontentloaded', action_timeout)
 	await _wait_for_optional_load_state(page, 'networkidle', min(timeout_ms, 30_000))
-	await wait_for_logged_in(page, SESSION_WAIT_TIMEOUT_MS)
+	if not await wait_for_logged_in(page, min(timeout_ms, SESSION_WAIT_TIMEOUT_MS), capture=capture):
+		raise RuntimeError('Login rejected or not confirmed')
 
 
 async def login_with_email_form(
@@ -768,6 +874,7 @@ async def login_with_email_form(
 	*,
 	provider: str = '',
 	account_name: str = '',
+	capture: BrowserAuthCapture | None = None,
 ) -> None:
 	await _open_email_login_form(
 		page,
@@ -775,5 +882,7 @@ async def login_with_email_form(
 		provider=provider,
 		account_name=account_name,
 	)
+	if capture and _origin(page.url) != _origin(capture.console_url):
+		raise RuntimeError('Unexpected login page origin')
 	await fill_email_credentials(page, email, password, timeout_ms)
-	await submit_login_form(page, timeout_ms)
+	await submit_login_form(page, timeout_ms, capture=capture)
