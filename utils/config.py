@@ -22,6 +22,7 @@ class ProviderConfig:
 	bypass_method: Literal['waf_cookies'] | None = None
 	waf_cookie_names: List[str] | None = None
 	login_api_path: str = '/api/user/login'
+	logout_api_path: str = '/api/user/auth/logout'
 
 	def __post_init__(self):
 		required_waf_cookies = set()
@@ -57,6 +58,7 @@ class ProviderConfig:
 			bypass_method=data.get('bypass_method'),
 			waf_cookie_names=data.get('waf_cookie_names'),
 			login_api_path=data.get('login_api_path', '/api/user/login'),
+			logout_api_path=data.get('logout_api_path', '/api/user/auth/logout'),
 		)
 
 	def needs_waf_cookies(self) -> bool:

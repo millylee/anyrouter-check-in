@@ -197,6 +197,30 @@ def login_with_password(client, account_name: str, provider_config, account: Acc
 	return {}
 
 
+def logout_after_password_login(client, account_name: str, provider_config, headers: dict) -> None:
+	"""撤销本次密码登录创建的服务端登录会话
+
+	新版 new-api 每次密码登录都会新建一个登录会话（Refresh Cookie 最长 30 天），
+	活跃会话有上限（默认 50 个），达到后新登录返回 409 AUTH_SESSION_LIMIT。
+	签到脚本若只登录不退出，每 6 小时运行一次约 12 天就会攒满上限，
+	之后脚本和手动登录都会被拒绝。因此密码登录后必须主动退出。
+
+	退出失败只记录日志、不影响签到结果：会话最终会过期，且下一次运行仍可签到。
+	访问令牌（PAT）不是登录会话，不能也不需要调用本接口。
+	"""
+	logout_url = f'{provider_config.domain}{provider_config.logout_api_path}'
+	try:
+		# 同一个 client 持有登录时下发的 Refresh Cookie；headers 含 Origin，
+		# 满足 Secure 模式下 logout 接口的 Origin 校验
+		response = client.post(logout_url, headers=headers, timeout=30)
+		if response.status_code == 200:
+			print(f'[AUTH] {account_name}: Logged out, login session revoked')
+		else:
+			print(f'[WARN] {account_name}: Logout failed - HTTP {response.status_code}')
+	except Exception as e:
+		print(f'[WARN] {account_name}: Logout request failed - {str(e)[:50]}...')
+
+
 def execute_check_in(client, account_name: str, provider_config, headers: dict):
 	"""执行签到请求"""
 	print(f'[NETWORK] {account_name}: Executing check-in')
@@ -303,6 +327,8 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		return False, None, None
 
 	client = httpx.Client(http2=True, timeout=30.0)
+	headers: dict = {}
+	auth_headers: dict | None = None
 
 	try:
 		client.cookies.update(waf_cookies)
@@ -347,6 +373,10 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		print(f'[FAILED] {account_name}: Error occurred during check-in process - {str(e)[:50]}...')
 		return False, None, None
 	finally:
+		# 仅当本次是密码登录且拿到 JWT（新版 new-api 创建了服务端登录会话）时退出；
+		# 访问令牌不创建会话，旧版 session cookie 登录也不走此接口
+		if not account.has_access_token() and auth_headers and 'Authorization' in auth_headers:
+			logout_after_password_login(client, account_name, provider_config, headers)
 		client.close()
 
 
