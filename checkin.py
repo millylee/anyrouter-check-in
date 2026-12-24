@@ -162,6 +162,10 @@ def login_with_password(client, account_name: str, provider_config, account: Acc
 	Returns:
 		认证请求头字典；登录失败返回 None
 	"""
+	if account.has_access_token():
+		print(f'[AUTH] {account_name}: Using access token')
+		return {'Authorization': 'Bearer ' + (account.token or '')}
+
 	print(f'[NETWORK] {account_name}: Logging in with username and password')
 
 	login_url = f'{provider_config.domain}{provider_config.login_api_path}'

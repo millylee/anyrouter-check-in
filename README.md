@@ -31,7 +31,7 @@
 
 ### 2. 准备账号信息
 
-AnyRouter 使用**账号密码**登录，只需准备好每个账号的登录用户名（或邮箱）和密码，脚本会自动完成绕过 WAF、登录和签到。
+AnyRouter 推荐使用**访问令牌**登录；也可使用账号密码登录。访问令牌不依赖登录会话。
 
 ### 3. 设置 GitHub Environment Secret
 
@@ -51,8 +51,7 @@ AnyRouter 使用**账号密码**登录，只需准备好每个账号的登录用
 [
   {
     "name": "我的主账号",
-    "username": "your_username",
-    "password": "your_password"
+    "token": "your_access_token"
   },
   {
     "name": "备用账号",
@@ -64,8 +63,8 @@ AnyRouter 使用**账号密码**登录，只需准备好每个账号的登录用
 
 **字段说明**：
 
-- `username` (必需)：登录用户名或邮箱
-- `password` (必需)：登录密码
+- `token` (推荐)：在站点「设置 → 访问令牌」创建的访问令牌；配置后优先使用
+- `username` + `password`：兼容的登录方式；需同时提供
 - `provider` (可选)：指定使用的服务商，默认为 `anyrouter`
 - `name` (可选)：自定义账号显示名称，用于通知和日志中标识账号
 
@@ -75,7 +74,9 @@ AnyRouter 使用**账号密码**登录，只需准备好每个账号的登录用
 - 如果未提供 `name` 字段，会使用 `Account 1`、`Account 2` 等默认名称
 - `anyrouter` 与 `agentrouter` 配置已内置，无需填写
 
-> 密码只应保存在 GitHub Secret 或本地 `.env`（已被 `.gitignore` 忽略）中，切勿提交到仓库。
+> 令牌和密码只应保存在 GitHub Secret 或本地 `.env`（已被 `.gitignore` 忽略）中，切勿提交到仓库。
+>
+> 创建访问令牌时，至少需要个人资料读取权限和钱包查看/编辑权限。
 
 ### 5. 启用 GitHub Actions
 
@@ -233,8 +234,8 @@ AnyRouter 使用**账号密码**登录，只需准备好每个账号的登录用
 如果签到失败，请检查：
 
 1. 账号配置格式是否正确（必须是 JSON 数组）
-2. 账号密码是否正确（可在浏览器中手动登录验证）
-3. 报 401 `invalid access token`：说明账号配置不是 `username` + `password` 格式，请按上方格式重新配置
+2. 登录返回 HTTP 409 或多个账号同时登录失败：新版站点优先使用访问令牌，并更新 `ANYROUTER_ACCOUNTS`
+3. 报 401 `invalid access token`：在站点「设置 → 访问令牌」重新生成令牌并更新 `ANYROUTER_ACCOUNTS`
 4. 站点是否开启了人机验证（Turnstile），开启后账号密码登录会失败
 5. 网站是否更改了登录或签到接口
 6. 查看 Actions 运行日志获取详细错误信息

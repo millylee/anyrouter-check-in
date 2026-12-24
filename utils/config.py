@@ -139,23 +139,30 @@ class AppConfig:
 class AccountConfig:
 	"""账号配置"""
 
-	username: str
-	password: str
+	username: str = ''
+	password: str = ''
 	provider: str = 'anyrouter'
 	name: str | None = None
+	token: str | None = None
 
 	@classmethod
 	def from_dict(cls, data: dict, index: int) -> 'AccountConfig':
 		"""从字典创建 AccountConfig"""
 		provider = data.get('provider', 'anyrouter')
 		name = data.get('name', f'Account {index + 1}')
+		if data.get('token'):
+			data = {'username': '', 'password': '', **data}
 
 		return cls(
 			username=str(data['username']),
 			password=str(data['password']),
 			provider=provider,
 			name=name if name else None,
+			token=str(data['token']) if data.get('token') else None,
 		)
+
+	def has_access_token(self) -> bool:
+		return bool(self.token)
 
 	def get_display_name(self, index: int) -> str:
 		"""获取显示名称"""
@@ -182,14 +189,16 @@ def load_accounts_config() -> list[AccountConfig] | None:
 				print(f'ERROR: Account {i + 1} configuration format is incorrect')
 				return None
 
-			if not account_dict.get('username') or not account_dict.get('password'):
+			has_credentials = bool(account_dict.get('username') and account_dict.get('password'))
+			has_access_token = bool(account_dict.get('token'))
+			if not has_credentials and not has_access_token:
 				if 'cookies' in account_dict:
 					print(
 						f'ERROR: Account {i + 1} uses cookies authentication, which is no longer supported. '
-						'Please use username and password instead'
+						'Please use an access token or username and password instead'
 					)
 				else:
-					print(f'ERROR: Account {i + 1} missing required fields (username, password)')
+					print(f'ERROR: Account {i + 1} requires an access token or both username and password')
 				return None
 
 			if 'name' in account_dict and not account_dict['name']:
